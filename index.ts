@@ -46,6 +46,7 @@ import {
 
 import { quote, shellWords } from "./src/shell.ts";
 import { shouldRouteReadRemote } from "./src/local-skill-routing.js";
+import { routeBgCommand } from "./src/bg-routing.js";
 import { cacheId, parseSshCommand, type ParsedSsh } from "./src/ssh/config.ts";
 import { createSshAuthenticator, type SshCredentialCache } from "./src/ssh/auth.ts";
 import { jumpSocket, probeFingerprint } from "./src/ssh/connection.ts";
@@ -90,6 +91,8 @@ interface RemoteConfig {
   execMaxLines?: number;
   execMaxBytes?: number;
   turnMaxBytes?: number;
+  /** Route `bg_run` (pi-background-tasks) into the active SSH workspace; default true. */
+  bgRouting?: boolean;
   /** Legacy fields migrated into endpoints on the next config write. */
   sshCommand?: string;
   remoteCwd?: string;
@@ -208,6 +211,10 @@ function withRemoteTimeout(command: string, timeoutSeconds: number): string {
   return `timeout -s TERM -k 5s ${timeoutSeconds}s bash -lc ${quote(command)}`;
 }
 
+function configuredBgRouting(config = loadRemoteConfig()): boolean {
+  return config.bgRouting !== false;
+}
+
 function configuredDisplayLines(config = loadRemoteConfig()): number {
   try { return parseDisplayLines(config.displayLines ?? DEFAULT_DISPLAY_LINES); }
   catch { return DEFAULT_DISPLAY_LINES; }
@@ -272,6 +279,7 @@ function normalizeRemoteConfig(config: RemoteConfig): RemoteConfig {
   let execMaxLines: number | undefined;
   let execMaxBytes: number | undefined;
   let turnMaxBytes: number | undefined;
+  const bgRouting = config.bgRouting === undefined ? undefined : Boolean(config.bgRouting);
   try { displayLines = config.displayLines === undefined ? undefined : parseDisplayLines(config.displayLines); } catch {}
   try { readMaxLines = config.readMaxLines === undefined ? undefined : parseOutputLines(config.readMaxLines, "Read max lines"); } catch {}
   try { readMaxBytes = config.readMaxBytes === undefined ? undefined : parseOutputBytes(config.readMaxBytes, "Read max bytes"); } catch {}
@@ -289,6 +297,7 @@ function normalizeRemoteConfig(config: RemoteConfig): RemoteConfig {
     ...(execMaxLines !== undefined ? { execMaxLines } : {}),
     ...(execMaxBytes !== undefined ? { execMaxBytes } : {}),
     ...(turnMaxBytes !== undefined ? { turnMaxBytes } : {}),
+    ...(bgRouting !== undefined ? { bgRouting } : {}),
   };
 }
 
@@ -518,7 +527,7 @@ function memoryManagementPrompt(remote: RemoteState): string {
 }
 
 function remoteWorkspacePrompt(remote: RemoteState): string {
-  return `SSH workspace: ${endpointDisplayLabel(remote, remote.cwd)}. The standard read, write, edit, and bash tools and user shell commands operate directly in this workspace.`;
+  return `SSH workspace: ${endpointDisplayLabel(remote, remote.cwd)}. The standard read, write, edit, and bash tools and user shell commands operate directly in this workspace. Non-agent bg_run commands also run here in the remote cwd (agent tasks and commands prefixed with "@local " stay local); the command runs in the remote login shell.`;
 }
 
 /** Renders prompt sections as tagged blocks for hosts that expose only the rendered system prompt. */
@@ -1979,6 +1988,21 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       }
       await connectInteractive(input, ctx);
     },
+  });
+
+  // pi-background-tasks spawns bg_run directly with the local shell, bypassing the
+  // wrapped bash tool. Rewrite the call while routing so the background process
+  // becomes an ssh client running the command in the remote cwd; bg_status,
+  // bg_logs, bg_kill and completion notifications then work on that process.
+  pi.on("tool_call", (event) => {
+    if (event.toolName !== "bg_run" || !remote || !routeRemoteTools || !configuredBgRouting()) return undefined;
+    const routed = routeBgCommand(event.input, {
+      remoteRouting: true,
+      sshCommand: remote.command,
+      remoteCwd: remote.cwd,
+    });
+    if (routed !== undefined) event.input.command = routed;
+    return undefined;
   });
 
   pi.on("turn_start", () => { turnOutputBytes = 0; });

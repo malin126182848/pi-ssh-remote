@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ### Added
 
-- None.
+- `bg_run` from `pi-background-tasks` now follows SSH tool routing: while routing is active, non-agent background commands run in the remote cwd via an `ssh` client process, so `bg_status`/`bg_logs`/`bg_kill` and completion notifications work unchanged. Agent tasks and `@local `-prefixed commands stay local; disable with `"bgRouting": false` in `ssh-remote-config.json`.
 
 ### Changed
 
