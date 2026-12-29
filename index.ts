@@ -45,6 +45,8 @@ import {
 } from "@earendil-works/pi-tui";
 
 import { quote, shellWords } from "./src/shell.ts";
+import { shouldRouteReadRemote } from "./src/local-skill-routing.js";
+import { routeBgCommand } from "./src/bg-routing.js";
 import { cacheId, parseSshCommand, type ParsedSsh } from "./src/ssh/config.ts";
 import { createSshAuthenticator, type SshCredentialCache } from "./src/ssh/auth.ts";
 import { jumpSocket, probeFingerprint } from "./src/ssh/connection.ts";
@@ -89,6 +91,8 @@ interface RemoteConfig {
   execMaxLines?: number;
   execMaxBytes?: number;
   turnMaxBytes?: number;
+  /** Route `bg_run` (pi-background-tasks) into the active SSH workspace; default true. */
+  bgRouting?: boolean;
   /** Legacy fields migrated into endpoints on the next config write. */
   sshCommand?: string;
   remoteCwd?: string;
@@ -123,6 +127,7 @@ interface PromptSectionHost {
   systemPromptOptions?: {
     cwd?: string;
     sections?: Record<string, string>;
+    skills?: Array<{ filePath?: string }>;
   };
 }
 // Use Pi's agent dir so Windows follows USERPROFILE and PI_CODING_AGENT_DIR is honored.
@@ -206,6 +211,10 @@ function withRemoteTimeout(command: string, timeoutSeconds: number): string {
   return `timeout -s TERM -k 5s ${timeoutSeconds}s bash -lc ${quote(command)}`;
 }
 
+function configuredBgRouting(config = loadRemoteConfig()): boolean {
+  return config.bgRouting !== false;
+}
+
 function configuredDisplayLines(config = loadRemoteConfig()): number {
   try { return parseDisplayLines(config.displayLines ?? DEFAULT_DISPLAY_LINES); }
   catch { return DEFAULT_DISPLAY_LINES; }
@@ -270,6 +279,7 @@ function normalizeRemoteConfig(config: RemoteConfig): RemoteConfig {
   let execMaxLines: number | undefined;
   let execMaxBytes: number | undefined;
   let turnMaxBytes: number | undefined;
+  const bgRouting = config.bgRouting === undefined ? undefined : Boolean(config.bgRouting);
   try { displayLines = config.displayLines === undefined ? undefined : parseDisplayLines(config.displayLines); } catch {}
   try { readMaxLines = config.readMaxLines === undefined ? undefined : parseOutputLines(config.readMaxLines, "Read max lines"); } catch {}
   try { readMaxBytes = config.readMaxBytes === undefined ? undefined : parseOutputBytes(config.readMaxBytes, "Read max bytes"); } catch {}
@@ -287,6 +297,7 @@ function normalizeRemoteConfig(config: RemoteConfig): RemoteConfig {
     ...(execMaxLines !== undefined ? { execMaxLines } : {}),
     ...(execMaxBytes !== undefined ? { execMaxBytes } : {}),
     ...(turnMaxBytes !== undefined ? { turnMaxBytes } : {}),
+    ...(bgRouting !== undefined ? { bgRouting } : {}),
   };
 }
 
@@ -516,7 +527,7 @@ function memoryManagementPrompt(remote: RemoteState): string {
 }
 
 function remoteWorkspacePrompt(remote: RemoteState): string {
-  return `SSH workspace: ${endpointDisplayLabel(remote, remote.cwd)}. The standard read, write, edit, and bash tools and user shell commands operate directly in this workspace.`;
+  return `SSH workspace: ${endpointDisplayLabel(remote, remote.cwd)}. The standard read, write, edit, and bash tools and user shell commands operate directly in this workspace. Non-agent bg_run commands also run here in the remote cwd (agent tasks and commands prefixed with "@local " stay local); the command runs in the remote login shell.`;
 }
 
 /** Renders prompt sections as tagged blocks for hosts that expose only the rendered system prompt. */
@@ -1564,6 +1575,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   const localWrite = withContext(createWriteTool(localCwd));
   const localEdit = withContext(createEditTool(localCwd));
   let localBash = withContext(createBashTool(localCwd));
+  let registeredLocalSkillPaths: string[] = [];
   const targetsLocalServerMemory = (path: unknown): boolean => {
     if (!remote || typeof path !== "string") return false;
     return resolve(path.replace(/^@/, "")) === serverMemoryFilePath(remote);
@@ -1572,7 +1584,13 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     ...localRead,
     description: `Read file contents. Remote text reads fetch only the requested range and return at most ${DEFAULT_READ_MAX_LINES} lines or ${formatSize(DEFAULT_READ_MAX_BYTES)} by default; use offset/limit to continue. ${REMOTE_FILE_TOOL_ROUTING_DESCRIPTION}`,
     promptGuidelines: ["Use read with offset/limit for remote code and logs; inspect large files in focused chunks instead of reading them wholesale."],
-    execute: (id, params, signal, update, ctx) => remote && routeRemoteTools && !targetsLocalServerMemory(params.path)
+    execute: (id, params, signal, update, ctx) => shouldRouteReadRemote(
+      params.path,
+      localCwd,
+      registeredLocalSkillPaths,
+      Boolean(remote) && routeRemoteTools,
+      targetsLocalServerMemory(params.path),
+    )
       ? executeRemoteRead(id, params, signal, update, ctx)
       : localRead.execute(id, params, signal, update, ctx),
   });
@@ -1972,6 +1990,21 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     },
   });
 
+  // pi-background-tasks spawns bg_run directly with the local shell, bypassing the
+  // wrapped bash tool. Rewrite the call while routing so the background process
+  // becomes an ssh client running the command in the remote cwd; bg_status,
+  // bg_logs, bg_kill and completion notifications then work on that process.
+  pi.on("tool_call", (event) => {
+    if (event.toolName !== "bg_run" || !remote || !routeRemoteTools || !configuredBgRouting()) return undefined;
+    const routed = routeBgCommand(event.input, {
+      remoteRouting: true,
+      sshCommand: remote.command,
+      remoteCwd: remote.cwd,
+    });
+    if (routed !== undefined) event.input.command = routed;
+    return undefined;
+  });
+
   pi.on("turn_start", () => { turnOutputBytes = 0; });
   pi.on("session_start", async (event, ctx) => {
     const settings = SettingsManager.create(ctx.cwd, getAgentDir(), {
@@ -2049,6 +2082,9 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       sections.ssh_remote_memory_management = memoryManagementPrompt(remote);
     }
     const options = host.systemPromptOptions;
+    registeredLocalSkillPaths = Array.isArray(options?.skills)
+      ? options.skills.flatMap((skill) => typeof skill?.filePath === "string" ? [skill.filePath] : [])
+      : [];
     if (options?.sections) {
       Object.assign(options.sections, sections);
       if (routing && remote) options.cwd = remote.cwd;

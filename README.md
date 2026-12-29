@@ -161,6 +161,8 @@ still alive and that the log has started.
 
 The default foreground timeout prevents an accidental long-running command from occupying the agent indefinitely, while an explicitly backgrounded job continues on the server.
 
+When the `pi-background-tasks` plugin is installed, non-agent `bg_run` calls follow the same routing: while tool routing is active, the background process becomes an `ssh` client running the command in the remote cwd (so write it in the remote login shell's syntax, not the local shell's). `bg_status`, `bg_logs`, `bg_kill` and completion notifications work on that process unchanged. Agent tasks (`isAgent: true`) and commands prefixed with `@local ` stay local, and the behavior can be disabled with `"bgRouting": false` in `~/.pi/agent/ssh-remote-config.json`. The `/bg` slash command still runs locally. Note the background process is a separate ssh connection (key/agent authentication), not the persistent `ssh2` connection used by the other tools.
+
 ### 3. Keep several machines understandable
 
 ```text
